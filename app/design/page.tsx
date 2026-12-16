@@ -72,7 +72,7 @@ const MIN_POLYGON_POINTS = 3;
 
 export default function DesignPage() {
   const router = useRouter();
-  const { game, loading, loadError, reloadContent } = useHunt();
+  const { game, loading, loadError, reloadContent, replaceGame } = useHunt();
   const { settings } = useSettings();
   const [draft, setDraft] = useState<Game | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -613,7 +613,27 @@ export default function DesignPage() {
    * /select screen resolves to it.
    */
   const play = () => {
-    if (save()) router.push("/select");
+    // Save first. `save()` surfaces a designer-facing banner and returns false
+    // on validation / localStorage failure, leaving the editor draft intact.
+    if (!save() || !working) return;
+    // Publish the just-saved pack into the live provider before navigating.
+    // gameId is unchanged while editing the active pack, so without this the
+    // provider keeps the object captured at mount and /select shows stale data.
+    // Any failure here aborts navigation rather than falling back to old data.
+    try {
+      replaceGame(working);
+    } catch (error) {
+      setSaveFailure({
+        summary:
+          error instanceof Error && error.message
+            ? error.message
+            : "试玩数据载入失败，已保留当前编辑内容，请重试。",
+        problems: [],
+        hidden: 0,
+      });
+      return;
+    }
+    router.push("/select");
   };
 
   const loadOfficialTemplate = () => {
