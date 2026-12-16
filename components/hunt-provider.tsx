@@ -40,6 +40,7 @@ import {
 } from "@/lib/game/state";
 import { DEFAULT_TRIGGER_RADIUS, distanceToLocation, isWithinRadius, type PositionFix } from "@/lib/location";
 import { entryScene, sceneOrder, type Game, type Scene } from "@/lib/game/types";
+import { preparePreviewGame } from "@/lib/game/preview-sync";
 import { loadGame, type LoadedGame } from "@/lib/content";
 import {
   clearGameState,
@@ -102,6 +103,12 @@ interface HuntContextValue {
   resetHunt: () => void;
   setState: (state: GameState) => void;
   reloadContent: (force?: boolean) => void;
+  /**
+   * Synchronously publish a freshly-saved authoring draft as the live pack.
+   * Used by the editor's 「保存并立即试玩」 so the play screens render the exact
+   * object the author just saved, without depending on a gameId change.
+   */
+  replaceGame: (game: Game) => void;
   exportCurrentSave: () => string | null;
   importSaveText: (text: string) => boolean;
   lastSaveAt: number | null;
@@ -140,6 +147,8 @@ export function HuntProvider({
   );
 
   const loadedGameRef = useRef<Game | null>(null);
+  /** Invalidates an in-flight load when the editor explicitly publishes a draft. */
+  const loadEpochRef = useRef(0);
 
   /** Dispatch with the loaded game automatically attached. */
   const act = useCallback((action: Parameters<typeof gameReducer>[2]) => {
@@ -154,10 +163,14 @@ export function HuntProvider({
 
   const load = useCallback(
     async (force = false) => {
+      const epoch = ++loadEpochRef.current;
       setLoading(true);
       setLoadError(null);
       try {
         const result = await loadGame(gameId, { forceNetwork: force });
+        // A synchronous playtest publish may have happened while this read was
+        // in flight. Never let the older bytes win.
+        if (epoch !== loadEpochRef.current) return;
         loadedGameRef.current = result.game;
         setLoaded(result);
 
@@ -172,9 +185,11 @@ export function HuntProvider({
         const hydrated = reconcileState(result.game, persisted);
         dispatch({ type: "HYDRATE", state: hydrated, __game: result.game } as never);
       } catch (err) {
-        setLoadError(err instanceof Error ? err.message : String(err));
+        if (epoch === loadEpochRef.current) {
+          setLoadError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setLoading(false);
+        if (epoch === loadEpochRef.current) setLoading(false);
       }
     },
     [gameId],
@@ -183,6 +198,41 @@ export function HuntProvider({
   useEffect(() => {
     void load();
   }, [load]);
+
+  /**
+   * Synchronously publish a freshly-saved authoring draft as the live pack.
+   *
+   * `load()` is keyed only on `gameId`, so editing the already-active pack
+   * never reloads it - 「保存并立即试玩」 would otherwise navigate to /select
+   * while the provider still holds the object captured at mount. This mirrors
+   * `load`'s post-read steps (ref + loaded + reconciled state) using the exact
+   * game the editor just persisted, and deliberately avoids any network read
+   * or gameId change so the snapshot/share semantics stay untouched.
+   */
+  const replaceGame = useCallback(
+    (next: Game) => {
+      // Invalidate any pending load before publishing, so a slower read of the
+      // pre-save bytes cannot overwrite the draft the editor just handed us.
+      loadEpochRef.current += 1;
+      // Match loadGame's authoring branch: validate/normalize and mark it local
+      // so /select treats the playtest target as the authored draft it is.
+      // `preparePreviewGame` also rejects a pack whose id is not this provider's
+      // gameId, so switching packs can never replace another work's data.
+      const { game: normalized, issues } = preparePreviewGame(gameId, next);
+      loadedGameRef.current = normalized;
+      setLoaded({ game: normalized, issues, source: "local" });
+      setLoading(false);
+      setLoadError(null);
+
+      // Re-hydrate progress against the new scene set so added/removed scenes
+      // in the draft are reflected on /select and /map instead of leaking the
+      // scene ids of the previous pack version.
+      const persisted = loadGameState(normalized.id);
+      const hydrated = reconcileState(normalized, persisted);
+      dispatch({ type: "HYDRATE", state: hydrated, __game: normalized } as never);
+    },
+    [gameId],
+  );
 
   /* ---------------------------------------------------------------- */
   /* Reduce GPS fixes into arrival state                             */
@@ -405,6 +455,7 @@ export function HuntProvider({
       resetHunt,
       setState: setStateExternal,
       reloadContent: (force = true) => void load(force),
+      replaceGame,
       exportCurrentSave,
       importSaveText,
       lastSaveAt,
@@ -423,6 +474,7 @@ export function HuntProvider({
       resetHunt,
       setStateExternal,
       load,
+      replaceGame,
       exportCurrentSave,
       importSaveText,
       lastSaveAt,
